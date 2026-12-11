@@ -13,6 +13,10 @@ States:  TRACKING --miss--> REACQUIRING --MISSES_TO_LOST misses--> LOST
          LOST --colour candidate (strict) or VLM seed--> REACQUIRING / TRACKING
          REACQUIRING --CONFIRM_FRAMES hits in a row (or VLM agrees)--> TRACKING
 A miss never produces a mask: `self.mask` is None on any frame where nothing valid was found.
+
+Strict colour gate: if `target_color` is set (e.g. 'green', from the prompt), every mask is intersected with
+"pixels of that colour" at seeding, on every frame, at GrabCut refinement and in the LOST search. A pixel of any
+other colour can never be part of the mask, and a VLM box around an object of another colour is rejected.
 """
 
 import math
@@ -21,6 +25,7 @@ import cv2
 import numpy as np
 
 import config
+from color_words import color_mask
 from segmenter_tracker.appearance import ColorModel
 from segmenter_tracker.mask_ops import clean_mask, component_mask, components, grabcut_from_box, grabcut_refine, grow_box
 
@@ -28,14 +33,15 @@ TRACKING, REACQUIRING, LOST = 'TRACKING', 'REACQUIRING', 'LOST'
 
 
 class SegmenterTracker:
-    def __init__(self):
+    def __init__(self, target_color=None):
         self.generation = 0          # bumped on every re-seed / loss; older VLM results are then ignored
-        self.reset()
+        self.reset(target_color)
 
     # ------------------------------------------------------------------ public API
 
-    def reset(self):
-        """Forget the target completely (used when the description changes)."""
+    def reset(self, target_color=None):
+        """Forget the target completely (used when the description changes). target_color: colour name or None."""
+        self.target_color = target_color
         self.color = ColorModel()
         self.status = LOST
         self.generation += 1
@@ -52,7 +58,14 @@ class SegmenterTracker:
         """Start (or restart) tracking from a VLM box [x, y, w, h] on the frame that box was computed for.
 
         Returns True if GrabCut produced a usable mask. On failure nothing changes (we never invent a mask)."""
-        raw = clean_mask(grabcut_from_box(frame, box))
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        cut = grabcut_from_box(frame, box)
+        if self.target_color:
+            gated = cut & color_mask(hsv, self.target_color)
+            if cv2.countNonZero(gated) < config.COLOR_SEED_MIN_FRACTION * max(1, cv2.countNonZero(cut)):
+                return False                        # the object in the box is mostly another colour: not ours
+            cut = gated
+        raw = clean_mask(cut)
         bx, by, bw, bh = box
         inside = [c for c in components(raw)
                   if bx <= c['centroid'][0] <= bx + bw and by <= c['centroid'][1] <= by + bh
@@ -61,7 +74,6 @@ class SegmenterTracker:
             return False
         best = max(inside, key=lambda c: c['area'])
         mask = component_mask(best)
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         self.color.learn(hsv, mask, best['bbox'], rate=1.0)
         self.generation += 1
         self._clear_track()
@@ -170,7 +182,7 @@ class SegmenterTracker:
             return None
 
         prob = self.color.back_project(hsv[wy:wy + wh, wx:wx + ww])
-        cand = clean_mask(prob >= config.BACKPROJ_THRESHOLD)
+        cand = clean_mask(self._gate(prob >= config.BACKPROJ_THRESHOLD, hsv[wy:wy + wh, wx:wx + ww]))
         if just_seen:
             # Leak guard: the object cannot grow far beyond where it was predicted in one frame
             pred = _translate(self.last_mask, shift)[wy:wy + wh, wx:wx + ww]
@@ -216,7 +228,7 @@ class SegmenterTracker:
     def _search_whole_frame(self, hsv):
         """LOST: look everywhere for a blob that strongly matches the colour model (needs confirming later)."""
         prob = self.color.back_project(hsv)
-        cand = clean_mask(prob >= config.BACKPROJ_THRESHOLD)
+        cand = clean_mask(self._gate(prob >= config.BACKPROJ_THRESHOLD, hsv))
         best = None
         for comp in components(cand):
             if not self._plausible(comp, None, self.good_area, config.LOCAL_REACQ_AREA_RATIO):
@@ -226,6 +238,13 @@ class SegmenterTracker:
             if similarity >= config.LOCAL_REACQ_MIN_SIMILARITY and (best is None or similarity > best[2]):
                 best = (comp, mask, similarity)
         return best
+
+    def _gate(self, candidate, hsv):
+        """Strict colour gate: keep only candidate pixels of the target colour (no-op if no colour was named)."""
+        candidate = np.where(candidate > 0, 255, 0).astype(np.uint8)
+        if self.target_color:
+            candidate &= color_mask(hsv, self.target_color)
+        return candidate
 
     def _plausible(self, comp, max_jump, ref_area, area_range):
         """Plausibility gates: minimum size, no teleport, no sudden size change."""
@@ -273,7 +292,7 @@ class SegmenterTracker:
             return
         # keep every refined piece that overlaps the current mask (the object may be split by an occluder)
         mask = np.zeros_like(self.mask)
-        for c in components(clean_mask(refined)):
+        for c in components(clean_mask(self._gate(refined, hsv))):
             piece = component_mask(c)
             if cv2.countNonZero(piece & self.mask) > 0:
                 mask |= piece

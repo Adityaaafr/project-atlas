@@ -35,6 +35,7 @@ Outputs go to `candidate\vision\out\`: `tracks.jsonl` (always) and `annotated.mp
 |---|---|
 | `--prompt "..."` | Plain-English description of the target (required). |
 | `--video FILE` / `--live SRC` | Input: a video file, or a camera index (`0`), a folder of frames, or a stream URL (`rtsp://`, `http://`). |
+| `--target-color auto\|none\|COLOUR` | Strict colour gate (see below). `auto` (default) = first colour word in the prompt; `none` = off; or a colour name. |
 | `--grounding-mode api\|mock` | `api` (default) uses the VLM from `.env`; `mock` is offline (see below). |
 | `--provider auto\|openai\|gemini` | API format. `auto` picks Gemini when the URL is `generativelanguage.googleapis.com`. |
 | `--output DIR` | Output folder (default `candidate/vision/out`). |
@@ -91,6 +92,7 @@ pink, magenta), or uses `--mock-bbox`. It answers in the same background thread 
 | `geometry.py` | Everything measured from the cleaned mask: centroid, boxes, orientation, area, motion. |
 | `sources.py` | `VideoFileSource`, `CameraSource`, `FrameFolderSource`, `StreamSource`: each yields `(frame, timestamp)`. Add a new input by adding one class. |
 | `render.py` / `outputs.py` | Overlay drawing / JSONL + MP4 writers and run metrics (monotonic clock). |
+| `color_words.py` | Colour words → HSV ranges: the strict colour gate and the mock grounder's colour search. |
 | `config.py` | **Every** threshold and tuning number, with units and a comment. |
 
 ### How one frame is processed (`process_frame`)
@@ -116,6 +118,25 @@ pink, magenta), or uses `--mock-bbox`. It answers in the same background thread 
    when confidence drops below `GROUND_LOW_CONFIDENCE`, and every `GROUND_INTERVAL_SEARCH_S` while
    REACQUIRING / LOST. Only one request is ever pending.
 5. **Measure** geometry from the cleaned mask and build the result.
+
+### Strict colour gate (only the colour you asked for)
+
+If the prompt names a colour, only pixels of **that colour** can ever be part of the mask. `color_words.py` turns the
+first colour word into HSV pixel ranges (red, orange, yellow, green, cyan, blue, purple, pink, brown, white, black,
+gray; synonyms: grey/silver → gray, violet → purple, magenta → pink, teal → cyan). The mask is intersected with
+"pixels of that colour" at all four places a mask is made:
+
+1. **Seeding**: GrabCut's cut-out inside the VLM box is gated. If less than `COLOR_SEED_MIN_FRACTION` of it is the
+   named colour, the VLM picked an object of another colour and the seed is **rejected**
+   (`grounding_event: "VLM box rejected: no green object in it"`).
+2. **Every frame**: the colour-model candidate is gated before cleaning.
+3. **GrabCut refresh**: the refined mask is gated, so the learned colour model cannot drift to other colours.
+4. **LOST search**: the whole-frame search only looks at pixels of the named colour.
+
+`--target-color green` forces a colour; `--target-color none` turns the gate off (for prompts like "the person
+holding a backpack", where the colour word does not describe the whole object). The active gate is printed at
+start-up, shown in the overlay, and written as `target_color` in every JSONL record. Saturation / brightness limits
+are in `config.py` (`COLOR_MIN_SATURATION`, `COLOR_MIN_VALUE`, ...).
 
 ### Asynchronous grounding rules
 
@@ -179,6 +200,7 @@ One JSON object per processed frame, flushed after each line.
 | `fps_instant` | float or null | 1 / time since the previous `process_frame` call (monotonic clock). |
 | `latency_ms` | float | Time spent inside `process_frame`. |
 | `vlm_sync_age_ms` | float or null | Stream time since the frame of the last VLM answer that confirmed or seeded the track. |
+| `target_color` | str or null | Colour enforced by the strict colour gate, or null when it is off. |
 | `grounding_event` | str | What happened with a VLM answer on this frame (e.g. `seeded from VLM box`, `VLM agrees`, `stale result ignored`, `error: ...`). |
 | `frame_size` | [w, h] | Working resolution the pixel values refer to. |
 
@@ -186,7 +208,7 @@ One JSON object per processed frame, flushed after each line.
 
 ```powershell
 cd candidate\vision
-py -m unittest discover -s tests -v          # 36 tests, ~6 s (also runs under pytest)
+py -m unittest discover -s tests -v          # 44 tests, ~10 s (also runs under pytest)
 py benchmarks\benchmark_fps.py               # writes out\benchmark.json
 py benchmarks\benchmark_fps.py --video C:\path\to\clip.mp4 --prompt "the red mug"   # on your own clip
 ```
@@ -200,6 +222,7 @@ moving → partly occluded by a moving bar → absent → back at a new position
 | `test_geometry.py` | Rotated rectangle and ellipse with exact ground truth: centroid (±0.5 px), area (±3% / ±2%, pixelization), orientation (±0.5° over 0–170°), tight box, oriented box size, split masks; circle flagged ambiguous; empty / 1-pixel / line masks handled safely. |
 | `test_tracking.py` | State machine: TRACKING through motion and occlusion (IoU > 0.9), REACQUIRING on the first missing frame, LOST after exactly `MISSES_TO_LOST`, LOST → REACQUIRING → TRACKING after `CONFIRM_FRAMES`, no mask on any absent frame, stale mask cleared, teleport rejected, same-colour distractor ignored. |
 | `test_pipeline.py` | `process_frame` end to end with the mock grounder: status order `… LOST → REACQUIRING → TRACKING`, no mask / `area_px = 0` / null geometry while absent, centroid error < 2 px, velocity ≈ 120 px/s from timestamps, failing API and "not found" never create a mask, stale answers ignored, and a 0.5 s VLM never delays a frame. |
+| `test_color_gate.py` | Strict colour gate: with "the green box" no mask pixel is ever non-green and the red target is never touched; with "the red box" the green block is never touched; a VLM box around the red object for a green prompt is rejected (no mask on any frame); a box covering a red and a touching green object keeps only red pixels; colour-word parsing; gate can be turned off. |
 | `test_grounder.py` | JSON parsing (fences, 0–1000 boxes, garbage, low confidence), config errors, provider auto-detection, OpenAI request shape and HTTP errors (HTTP mocked), worker de-duplication and exception handling. |
 
 Measured on this machine (11th Gen Intel Core i7-11800H, 16 logical CPUs, CPU only, OpenCV 5.0.0, Python 3.13.8),
@@ -207,10 +230,10 @@ Measured on this machine (11th Gen Intel Core i7-11800H, 16 logical CPUs, CPU on
 
 | Case | Frames | Avg FPS | Latency mean | Latency p95 | Max |
 |---|---|---|---|---|---|
-| Pipeline only (668 TRACKING / 67 REACQUIRING / 165 LOST frames) | 900 | **206** | 4.8 ms | 6.5 ms | 24.6 ms |
-| Pipeline + overlay rendering + JSON | 900 | **172** | 4.9 ms | 6.8 ms (loop) | 24.0 ms |
-| Stress: target covering 34% of the frame (tracker only) | 300 | ~60 | 16.5 ms | 20.3 ms | 38.8 ms |
-| Stress: LOST full-frame search in a cluttered scene (tracker only) | 200 | ~161 | 6.2 ms | 6.5 ms | 8.3 ms |
+| Pipeline only, colour gate on (668 TRACKING / 67 REACQUIRING / 165 LOST frames) | 900 | **188** | 5.3 ms | 8.3 ms | 25.4 ms |
+| Pipeline + overlay rendering + JSON | 900 | **157** | 5.4 ms | 9.2 ms (loop) | 26.0 ms |
+| Stress: target covering 34% of the frame (tracker only) | 300 | ~58 | 17.2 ms | 22.3 ms | 42.0 ms |
+| Stress: LOST full-frame search in a cluttered scene (tracker only) | 200 | ~146 | 6.9 ms | 7.3 ms | 9.0 ms |
 
 **15 FPS target: met** in every case, with a wide margin. Real footage will be slower than the synthetic clip (more
 texture, larger objects), so `benchmark_fps.py --video` is there to re-measure on any clip. A real webcam run here
@@ -218,6 +241,9 @@ was limited by the camera (~22 FPS loop) with ~1.6 ms mean processing time.
 
 ## Limitations (honest)
 
+- **The colour gate is strict on purpose.** Parts of the object in another colour (a white logo on a green mug)
+  are left out of the mask, and strong coloured lighting or deep shadow can push the object's own pixels outside
+  the colour range. Use `--target-color none` when the colour word only describes part of the target.
 - **Appearance = colour.** Local tracking relies on the object's colour differing from what surrounds it. A grey
   object on a grey table, or strong lighting changes, will drift or be lost; the periodic VLM check and GrabCut
   refresh limit this but do not remove it.

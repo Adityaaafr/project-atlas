@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))               # so `py candidate/vision/runner.py` works from any folder
 
 import config                                # noqa: E402
+from color_words import resolve_color        # noqa: E402
 import render                                # noqa: E402
 from grounder import ConfigError, VisionGrounder, make_adapter   # noqa: E402
 from outputs import JsonlWriter, RunMetrics, VideoWriter         # noqa: E402
@@ -37,6 +38,9 @@ def parse_args(argv=None):
     ap.add_argument('--sample-fps', type=float, default=None, help='process at most this many frames per second')
     ap.add_argument('--working-width', type=int, default=config.WORKING_WIDTH, help='processing width in px')
     ap.add_argument('--grounding-mode', choices=['api', 'mock'], default='api')
+    ap.add_argument('--target-color', default='auto',
+                    help='strict colour gate: auto (first colour word in the prompt, default), none, '
+                         'or a colour: red orange yellow green cyan blue purple pink brown white black gray')
     ap.add_argument('--provider', choices=['auto', 'openai', 'gemini'], default='auto',
                     help='API format (auto: Gemini if the URL is generativelanguage.googleapis.com)')
     ap.add_argument('--mock-bbox', type=float, nargs=4, metavar=('X1', 'Y1', 'X2', 'Y2'),
@@ -63,6 +67,7 @@ def main(argv=None):
     args = parse_args(argv)
     load_env()
     try:
+        target_color = resolve_color(args.target_color, args.prompt)    # validates the option early
         adapter = make_adapter(args.grounding_mode, args.provider, args.mock_bbox)
         source = VideoFileSource(args.video, args.sample_fps, realtime=not args.fast) if args.video else open_live_source(args.live, args.sample_fps, realtime=not args.fast)
     except (ConfigError, FileNotFoundError, RuntimeError, ValueError) as exc:
@@ -71,9 +76,10 @@ def main(argv=None):
 
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
-    print(f'source: {source.name} | grounding: {adapter.name} | prompt: "{args.prompt}" | output: {out_dir}')
+    print(f'source: {source.name} | grounding: {adapter.name} | prompt: "{args.prompt}" | '
+          f'colour gate: {target_color or "off"} | output: {out_dir}')
 
-    pipeline = VisionPipeline(VisionGrounder(adapter), args.working_width)
+    pipeline = VisionPipeline(VisionGrounder(adapter), args.working_width, args.target_color)
     tracks = JsonlWriter(out_dir / 'tracks.jsonl')
     video_fps = args.sample_fps or getattr(source, 'fps', 30.0)
     video = VideoWriter(out_dir / 'annotated.mp4', video_fps) if args.save_video else None

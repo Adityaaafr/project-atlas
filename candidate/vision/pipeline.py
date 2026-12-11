@@ -11,13 +11,17 @@ import cv2
 
 import config
 import geometry
+from color_words import resolve_color
 from segmenter_tracker import LOST, REACQUIRING, TRACKING, SegmenterTracker
 
 
 class VisionPipeline:
-    def __init__(self, grounder, working_width=config.WORKING_WIDTH):
+    def __init__(self, grounder, working_width=config.WORKING_WIDTH, target_color='auto'):
+        """target_color: 'auto' (first colour word in the prompt), 'none' (no colour gate) or a colour name."""
         self.grounder = grounder
         self.working_width = working_width
+        self.target_color_option = target_color
+        self.target_color = None         # the colour actually enforced for the current description
         self.tracker = SegmenterTracker()
         self.description = None
         self.frame_idx = 0
@@ -40,7 +44,8 @@ class VisionPipeline:
         start = time.monotonic()
         if description != self.description:          # new prompt: forget the old target
             self.description = description
-            self.tracker.reset()
+            self.target_color = resolve_color(self.target_color_option, description)
+            self.tracker.reset(self.target_color)
             self._reset_grounding_state()
 
         frame = self._resize(frame)
@@ -110,7 +115,8 @@ class VisionPipeline:
                 return False
 
         if not tr.seed(req_frame, req_gray, vlm_box, req_t):
-            self.grounding_event = 'VLM box given but GrabCut found no object: ignored'
+            self.grounding_event = ('VLM box rejected: no ' + self.target_color + ' object in it' if self.target_color
+                                    else 'VLM box given but GrabCut found no object: ignored')
             return False
         self.disagreements = 0
         self.sync_t = req_t
@@ -171,6 +177,7 @@ class VisionPipeline:
             'confidence': 0.0,
             'vlm_sync_age_ms': None if self.sync_t is None else (t - self.sync_t) * 1000.0,
             'grounding_event': self.grounding_event,
+            'target_color': self.target_color,
             'frame_size': [frame.shape[1], frame.shape[0]],
             'frame': frame,          # working-resolution frame (for rendering; not written to JSON)
             'mask': None,            # cleaned binary mask, or None when the target is not visible

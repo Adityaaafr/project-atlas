@@ -15,6 +15,7 @@ import numpy as np
 import requests
 
 import config
+from color_words import color_mask, find_color
 from grounder.base import GroundingResult, build_prompt, encode_jpeg_base64, parse_model_reply, normalize_bbox
 
 
@@ -115,15 +116,6 @@ class GeminiAdapter:
         return parse_model_reply(text)
 
 
-# HSV hue ranges (OpenCV hue is 0..179) for colour words the mock understands.
-COLOR_HUES = {
-    'red': [(0, 10), (170, 179)], 'orange': [(10, 22)], 'yellow': [(22, 35)], 'green': [(35, 85)],
-    'cyan': [(85, 100)], 'blue': [(100, 130)], 'purple': [(130, 155)], 'violet': [(130, 155)],
-    'pink': [(155, 170)], 'magenta': [(145, 170)],
-}
-MOCK_MIN_SAT, MOCK_MIN_VAL, MOCK_MIN_AREA_FRAC = 80, 60, 0.0015
-
-
 class MockAdapter:
     """Offline stand-in for a VLM (development and tests only)."""
     name = 'mock'
@@ -137,20 +129,18 @@ class MockAdapter:
         if self.fixed_bbox:
             return GroundingResult(ok=True, found=True, bbox_norm=self.fixed_bbox, confidence=0.9,
                                    description=f'mock fixed box for "{description}"')
-        colors = [c for c in COLOR_HUES if c in description.lower()]
-        if not colors:
+        color = find_color(description)
+        if color is None:
             return GroundingResult(ok=True, found=False, confidence=0.0,
                                    description='mock: no colour word in the description, cannot ground offline')
         hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-        mask = np.zeros(hsv.shape[:2], np.uint8)
-        for lo, hi in COLOR_HUES[colors[0]]:
-            mask |= cv2.inRange(hsv, (lo, MOCK_MIN_SAT, MOCK_MIN_VAL), (hi, 255, 255))
+        mask = color_mask(hsv, color)
         n, _, stats, _ = cv2.connectedComponentsWithStats(mask)
         h, w = mask.shape
-        if n <= 1 or stats[1:, cv2.CC_STAT_AREA].max() < MOCK_MIN_AREA_FRAC * h * w:
-            return GroundingResult(ok=True, found=False, confidence=0.0, description=f'mock: no {colors[0]} object')
+        if n <= 1 or stats[1:, cv2.CC_STAT_AREA].max() < config.MOCK_MIN_AREA_FRAC * h * w:
+            return GroundingResult(ok=True, found=False, confidence=0.0, description=f'mock: no {color} object')
         best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
         x, y, bw, bh = stats[best, :4]
         return GroundingResult(ok=True, found=True, bbox_norm=[x / w, y / h, (x + bw) / w, (y + bh) / h],
-                               confidence=0.8, description=f'mock: largest {colors[0]} blob',
-                               attributes={'color': colors[0]})
+                               confidence=0.8, description=f'mock: largest {color} blob',
+                               attributes={'color': color})

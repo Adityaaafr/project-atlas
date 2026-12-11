@@ -25,6 +25,18 @@ GROUND_DISAGREE_COUNT = 2           # consecutive disagreements before we re-see
 MOCK_LATENCY_S = 0.40               # simulated VLM latency in mock mode (sleeps in the worker thread only)
 
 # ---------------------------------------------------------------------------
+# Strict colour gate (color_words.py): when the prompt names a colour, only pixels of that colour can be in the mask
+# ---------------------------------------------------------------------------
+COLOR_MIN_SATURATION = 70           # below this a pixel is too grey to count as a hue colour
+COLOR_MIN_VALUE = 40                # below this a pixel is too dark to judge its hue
+ACHROMATIC_MAX_SATURATION = 45      # white / gray / silver: saturation at most this
+WHITE_MIN_VALUE = 180               # white: brightness at least this (gray lies between black and white)
+BLACK_MAX_VALUE = 60                # black: brightness at most this
+BROWN_MAX_VALUE = 150               # brown = dark orange/red hue
+COLOR_SEED_MIN_FRACTION = 0.35      # a VLM seed is rejected if less than this share of its GrabCut mask is the named colour
+MOCK_MIN_AREA_FRAC = 0.0015         # mock grounder: smallest blob it reports, as a fraction of the frame
+
+# ---------------------------------------------------------------------------
 # Initial segmentation (GrabCut seeded by the VLM box)
 # ---------------------------------------------------------------------------
 GRABCUT_ITERATIONS = 3

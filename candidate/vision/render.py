@@ -40,7 +40,9 @@ def draw(result, description, avg_fps=None):
     age_text = f'VLM age {age / 1000:.1f}s' if age is not None else 'VLM age --'
     cv2.putText(img, f'{fps_text}  |  {age_text}  |  conf {result["confidence"]:.2f}', (150, 20), FONT, 0.5,
                 (255, 255, 255), 1)
-    cv2.putText(img, f'prompt: {description}'[:90], (8, 42), FONT, 0.45, (220, 220, 220), 1)
+    gate = result.get('target_color')
+    cv2.putText(img, f'prompt: {description}  |  colour gate: {gate or "off"}'[:100], (8, 42), FONT, 0.45,
+                (220, 220, 220), 1)
     return img
 
 

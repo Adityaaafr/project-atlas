@@ -10,7 +10,7 @@ import numpy as np
 JSONL_FIELDS = [
     'frame_idx', 'timestamp_ms', 'status', 'centroid_px', 'centroid_norm', 'bbox', 'oriented_bbox',
     'orientation_deg', 'orientation_ambiguous', 'area_px', 'area_pct', 'displacement_px', 'velocity_px_s',
-    'confidence', 'fps_instant', 'latency_ms', 'vlm_sync_age_ms', 'grounding_event', 'frame_size',
+    'confidence', 'fps_instant', 'latency_ms', 'vlm_sync_age_ms', 'grounding_event', 'target_color', 'frame_size',
 ]
 
 

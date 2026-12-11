@@ -20,13 +20,13 @@
   "results": {
     "pipeline_only": {
       "frames": 900,
-      "elapsed_s": 4.36,
-      "avg_fps": 206.4,
-      "process_frame_latency_mean_ms": 4.84,
-      "process_frame_latency_p95_ms": 6.54,
-      "process_frame_latency_max_ms": 24.59,
-      "loop_latency_mean_ms": 4.84,
-      "loop_latency_p95_ms": 6.55,
+      "elapsed_s": 4.798,
+      "avg_fps": 187.6,
+      "process_frame_latency_mean_ms": 5.32,
+      "process_frame_latency_p95_ms": 8.26,
+      "process_frame_latency_max_ms": 25.42,
+      "loop_latency_mean_ms": 5.33,
+      "loop_latency_p95_ms": 8.28,
       "status_counts": {
         "LOST": 165,
         "REACQUIRING": 67,
@@ -36,13 +36,13 @@
     },
     "pipeline_plus_render_and_json": {
       "frames": 900,
-      "elapsed_s": 5.23,
-      "avg_fps": 172.1,
-      "process_frame_latency_mean_ms": 4.86,
-      "process_frame_latency_p95_ms": 6.53,
-      "process_frame_latency_max_ms": 24.0,
-      "loop_latency_mean_ms": 5.81,
-      "loop_latency_p95_ms": 6.84,
+      "elapsed_s": 5.716,
+      "avg_fps": 157.4,
+      "process_frame_latency_mean_ms": 5.38,
+      "process_frame_latency_p95_ms": 8.77,
+      "process_frame_latency_max_ms": 25.99,
+      "loop_latency_mean_ms": 6.35,
+      "loop_latency_p95_ms": 9.19,
       "status_counts": {
         "LOST": 165,
         "REACQUIRING": 67,
@@ -53,17 +53,17 @@
     "stress_tracker_only": {
       "large_target_tracking": {
         "frames": 300,
-        "mean_ms": 16.52,
-        "p95_ms": 20.26,
-        "max_ms": 38.78,
-        "fps_equivalent": 60.5
+        "mean_ms": 17.19,
+        "p95_ms": 22.28,
+        "max_ms": 41.96,
+        "fps_equivalent": 58.2
       },
       "cluttered_lost_search": {
         "frames": 200,
-        "mean_ms": 6.2,
-        "p95_ms": 6.45,
-        "max_ms": 8.32,
-        "fps_equivalent": 161.3
+        "mean_ms": 6.86,
+        "p95_ms": 7.3,
+        "max_ms": 9.03,
+        "fps_equivalent": 145.7
       }
     }
   }
