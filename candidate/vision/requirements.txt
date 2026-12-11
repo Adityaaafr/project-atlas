@@ -1,0 +1,7 @@
+# Tested with Python 3.13.8 on Windows 11 (CPU only).
+# opencv-python includes the preview window. If you already have opencv-python-headless 5.0.0.93 installed,
+# everything except the live window works with it; do not install both packages side by side.
+opencv-python==5.0.0.93
+numpy==2.5.2
+requests==2.32.3
+python-dotenv==1.2.4
