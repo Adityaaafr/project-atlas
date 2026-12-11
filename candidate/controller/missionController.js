@@ -9,11 +9,13 @@
  *   -> descend -> release -> retreat
  *
  * Every move is tested with checkCollision() BEFORE it is executed.
- * Travel legs try routes from simplest to most complex and use the first collision-free one:
- *   1. straight across at hover height
- *   2. straight across higher up (every 10 cm, and just above each obstacle's top)
- *   3. swing around obstacles along an arc that is further out from (or closer to) the robot base
+ * For each travel leg the controller builds candidate routes, keeps the collision-free ones and
+ * runs the FASTEST (timed with the simulator's own motion-time formula):
+ *   0. one direct joint move to the goal (fewest commands)
+ *   1. straight across at a travel height (every 5 cm from the lower end of the leg, and just above each obstacle)
+ *   2. swing around obstacles along an arc that is further out from (or closer to) the robot base
  * Routes are first planned with 10 mm of spare clearance; if none exists, with the exact check.
+ * If the exact grasp or release pose collides, the nearest free point inside the allowed tolerance is used.
  */
 
 // ---- Tuning constants (distances in metres) ----
@@ -23,10 +25,13 @@ const OBSTACLE_CLEARANCE = 0.14;  // TCP height above an obstacle top when flyin
 const DETOUR_GAP = 0.10;          // how far outside/inside an obstacle a detour arc passes
 const TRAVEL_MARGIN = 0.01;       // extra clearance our own check demands on travel moves
 const MAX_TRAVEL_HEIGHT = 0.95;   // do not plan routes higher than this
-const HEIGHT_STEP = 0.10;         // also try travel heights every 10 cm between hover and the maximum
+const HEIGHT_STEP = 0.05;         // also try travel heights every 5 cm between hover and the maximum
 const MAX_GRASP_ATTEMPTS = 3;     // retries after a gripper slip or a missed grasp
 const SPEED_TRAVEL = 1.0;         // speedScale for travel moves (simulator limit is 1.0)
-const SPEED_APPROACH = 0.5;       // slower speedScale near the part and the platform
+const SPEED_APPROACH = 1.0;       // speedScale for short vertical moves near the part and platform (was 0.5 in Level 1)
+const POINT_STEP = 0.005;         // grid step when searching for a nearby free grasp/release point
+const RELEASE_SHIFT_XY = 0.015;   // max sideways shift of the release point (placement tolerance is 25 mm)
+const RELEASE_SHIFT_Z = 0.03;     // max extra release height (5 mm + 30 mm stays under the 45 mm drop limit)
 
 /** Main entry point called by the simulator. */
 export async function runMission(tools, context = {}) {
@@ -56,8 +61,18 @@ export default runMission;
 /** Move above the part, descend, close the gripper and lift. Returns true if the part is held. */
 function pick(tools, env, partId, notes, attempt) {
   const part = tools.getObjectPose(partId).data; // fresh reading before every attempt
-  const graspPoint = part.position;              // TCP goes to the part's centre
   const yaw = part.yaw;                          // line the jaws up with the part
+
+  // TCP goes to the part's centre. If the arm cannot be there without a collision, use the nearest
+  // free point that is still inside the grasp zone (minus the sensor-noise bound and 4 mm spare).
+  const gripper = tools.getRobotSpec().gripper;
+  const noise = env.sensorModel?.maxPositionError || 0;
+  const graspPoint = freePointNear(tools, part.position, yaw,
+    gripper.graspRadiusXY - noise - 0.004, gripper.graspToleranceZ - 0.008);
+  if (!graspPoint) {
+    notes.push('no collision-free grasp point inside the grasp zone');
+    return false;
+  }
   const hover = above(graspPoint, HOVER_HEIGHT);
 
   if (!travelTo(tools, env, hover, yaw, notes, 'to part')) return false;
@@ -83,11 +98,17 @@ function place(tools, env, partId, notes) {
   const offset = [truePart[0] - tcp[0], truePart[1] - tcp[1], truePart[2] - tcp[2]];
 
   const dest = env.destination.position;           // where the part's centre must end up
-  const release = [
+  const idealRelease = [
     dest[0] - offset[0],
     dest[1] - offset[1],
     dest[2] - offset[2] + PLACE_CLEARANCE,
   ];
+  // Normally exactly idealRelease; only if that pose collides, the nearest free point within the release limits.
+  const release = freePointNear(tools, idealRelease, yaw, RELEASE_SHIFT_XY, RELEASE_SHIFT_Z);
+  if (!release) {
+    notes.push('no collision-free release point within the placement limits');
+    return false;
+  }
   const hover = above(release, HOVER_HEIGHT);
 
   if (!travelTo(tools, env, hover, yaw, notes, 'to station B')) return false;
@@ -127,24 +148,59 @@ function finish(tools, env, context, notes, outcome) {
 // ---------------------------------------------------------------------------
 
 /**
- * Travel from the current TCP position to `goal` along the first collision-free route.
+ * Travel from the current TCP position to `goal` along the FASTEST collision-free candidate route.
+ * Every candidate is checked (planning costs no simulated time) and timed with the simulator's own
+ * motion-time formula; the quickest one is executed.
  * First pass demands TRAVEL_MARGIN of spare room; if no route has it (tight layouts),
  * a second pass accepts any route the simulator's exact check calls collision-free.
  */
 function travelTo(tools, env, goal, yaw, notes, label) {
   const start = currentTcp(tools);
+  const startJoints = tools.getJointPositions().data;
+  const spec = tools.getRobotSpec();
   for (const margin of [TRAVEL_MARGIN, 0]) {
+    let best = null;
     for (const route of candidateRoutes(start, goal, env)) {
       const jointPath = planPath(tools, route.waypoints, yaw, margin);
-      if (jointPath) {
-        notes.push(`${label}: ${route.name} (margin ${margin * 1000} mm)`);
-        tools.setPlannedPath([start, ...route.waypoints]);
-        return jointPath.every((joints) => tools.moveJoints(joints, { speedScale: SPEED_TRAVEL }).ok);
-      }
+      if (!jointPath) continue;
+      const time = pathTime(spec, startJoints, jointPath);
+      if (!best || time < best.time) best = { route, jointPath, time };
+    }
+    if (best) {
+      notes.push(`${label}: ${best.route.name} (margin ${margin * 1000} mm, est ${best.time.toFixed(2)} s)`);
+      tools.setPlannedPath([start, ...best.route.waypoints]);
+      return best.jointPath.every((joints) => tools.moveJoints(joints, { speedScale: SPEED_TRAVEL }).ok);
     }
   }
   notes.push(`${label}: no collision-free route found`);
   return false;
+}
+
+/** Estimated execution time of a list of joint moves: per-move overhead + motion time of each move. */
+function pathTime(spec, startJoints, jointPath) {
+  let total = 0;
+  let from = startJoints;
+  for (const to of jointPath) {
+    total += spec.timing.moveCommandOverhead + moveDuration(spec, from, to, SPEED_TRAVEL);
+    from = to;
+  }
+  return total;
+}
+
+/**
+ * Motion time of one joint move, same formula as the simulator (packages/robot-model computeJointMoveDuration):
+ * each joint accelerates, cruises and decelerates; the slowest joint sets the time.
+ */
+function moveDuration(spec, from, to, speedScale) {
+  let slowest = 0;
+  for (let i = 0; i < 6; i++) {
+    const dq = Math.abs(to[i] - from[i]);
+    const vMax = spec.joints[i].maxVelocity * speedScale;
+    const aMax = spec.joints[i].maxAcceleration * speedScale;
+    const t = dq <= (vMax * vMax) / aMax ? 2 * Math.sqrt(dq / aMax) : dq / vMax + vMax / aMax;
+    slowest = Math.max(slowest, t);
+  }
+  return slowest;
 }
 
 /**
@@ -155,6 +211,9 @@ function candidateRoutes(start, goal, env) {
   const routes = [];
   const heights = travelHeights(start, goal, env.obstacles);
   const radii = detourRadii(start, goal, env.obstacles);
+
+  // 0) one direct joint move to the goal: fewest commands, used whenever it is collision-free
+  routes.push({ name: 'direct joint move', waypoints: [goal] });
 
   // a) and b): go straight across at each height (lowest first)
   for (const h of heights) {
@@ -175,9 +234,12 @@ function candidateRoutes(start, goal, env) {
   return routes.map((route) => ({ ...route, waypoints: removeRepeats(start, route.waypoints) }));
 }
 
-/** Heights to try, lowest first: the hover height, every HEIGHT_STEP above it, and just above each obstacle. */
+/**
+ * Heights to try, lowest first: from the lower of start/goal, every HEIGHT_STEP up, and just above each obstacle.
+ * Starting from the LOWER end lets the arm drop down first (e.g. from the high home pose to a far-out part).
+ */
 function travelHeights(start, goal, obstacles) {
-  const base = Math.max(start[2], goal[2]);
+  const base = Math.min(start[2], goal[2]);
   const heights = [];
   for (let h = base; h <= MAX_TRAVEL_HEIGHT; h += HEIGHT_STEP) heights.push(h);
   for (const obs of obstacles) {
@@ -230,6 +292,39 @@ function planPath(tools, waypoints, yaw, margin) {
 // ---------------------------------------------------------------------------
 // Low-level helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * Return `center` if the arm can stand there without a collision. Otherwise return the closest
+ * collision-free point at most `maxXY` sideways and `maxZ` higher (5 mm grid, nearest first), or null.
+ */
+function freePointNear(tools, center, yaw, maxXY, maxZ) {
+  // Grid built outward from zero (i * step) so the exact centre [0, 0, 0] is always included.
+  const nXY = Math.floor(maxXY / POINT_STEP);
+  const nZ = Math.floor(maxZ / POINT_STEP);
+  const offsets = [];
+  for (let k = 0; k <= nZ; k++) {
+    for (let i = -nXY; i <= nXY; i++) {
+      for (let j = -nXY; j <= nXY; j++) {
+        const [dx, dy, dz] = [i * POINT_STEP, j * POINT_STEP, k * POINT_STEP];
+        if (Math.hypot(dx, dy) <= maxXY) offsets.push([dx, dy, dz]);
+      }
+    }
+  }
+  offsets.sort((a, b) => Math.hypot(...a) - Math.hypot(...b)); // smallest shift first, so [0, 0, 0] first
+
+  for (const [dx, dy, dz] of offsets) {
+    const point = [center[0] + dx, center[1] + dy, center[2] + dz];
+    if (poseIsFree(tools, point, yaw)) return point;
+  }
+  return null;
+}
+
+/** True if at least one IK solution (arm configuration) for this TCP point is collision-free. */
+function poseIsFree(tools, position, yaw) {
+  const ik = tools.solveIK({ position, yaw });
+  if (!ik.ok) return false;
+  return ik.data.allSolutions.some((s) => !tools.checkCollision(s.joints).data.colliding);
+}
 
 /**
  * Check a short vertical move with checkCollision, then execute it. Returns true on success.
