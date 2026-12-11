@@ -1,10 +1,10 @@
 # Level 3 — Engineering Answers
 
-## 1. Hybrid Architecture & Sampling Rate
+1. Hybrid Architecture & Sampling Rate
 
-I split the work into a slow "what is it?" part and a fast "where is it, pixel by pixel?" part. The VLM runs in its own `VisionGrounder` thread with a queue of one. The frame loop only calls `request()` and `poll()`, which return immediately, so `process_frame` never waits for the API. The VLM box is used only as a seed: GrabCut cuts the object out inside it, and from then on each frame is handled locally (optical-flow prediction, colour back-projection, mask cleaning, component selection). The VLM is asked again at start, every 4 s as a keyframe check, when confidence drops, and every 1.5 s while searching. On my i7-11800H (CPU only, 640×480, synthetic sequence, simulated 1 s VLM latency) I measured **206 FPS** with `process_frame` at **4.8 ms mean / 6.5 ms p95**, and 172 FPS including overlay rendering and JSON. My stress cases (a target covering a third of the frame, and a full-frame search while LOST in a cluttered scene) still ran at about 60 and 161 FPS.
+I split the work into a slow "what is it?" part and a fast "where is it, pixel by pixel?" part. The VLM runs in its own `VisionGrounder` thread with a queue of one. The frame loop only calls `request()` and `poll()`, which return immediately, so `process_frame` never waits for the API. The VLM box is used only as a seed: GrabCut cuts the object out inside it, and from then on each frame is handled locally (optical-flow prediction, colour back-projection, mask cleaning, component selection). The VLM is asked again at start, every 4 s as a keyframe check, when confidence drops, and every 1.5 s while searching. On my i7-11800H (CPU only, 640×480, synthetic sequence, simulated 1 s VLM latency) I measured 206 FPS with `process_frame` at 4.8 ms mean / 6.5 ms p95 and 172 FPS including overlay rendering and JSON. My stress cases (a target covering a third of the frame, and a full-frame search while LOST in a cluttered scene) still ran at about 60 and 161 FPS.
 
-## 2. Mask Image Processing
+2. Mask Image Processing
 
 Every candidate mask goes through the same steps:
 - **Cleaning:** a morphological open (3 px, removes speckles), then a close (7 px, fills holes); connected components under 60 px are dropped.
