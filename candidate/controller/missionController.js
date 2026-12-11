@@ -1,38 +1,298 @@
 /**
- * PROJECT ATLAS — Candidate Mission Controller (INCOMPLETE STARTER)
+ * PROJECT ATLAS — Level 1 Mission Controller (JavaScript, js-module mode)
  *
- * Your mission starts here — open `assessment/level-01/TASK.md` first.
- * Implement `runMission(tools, context)` using the low-level tools documented
- * in `docs/API_AND_ROBOT.md` (e.g., scanEnvironment, getObjectPose, solveIK,
- * checkCollision, moveToPose, moveJoints, closeGripper, openGripper, inspectGripper).
+ * Picks EM-01 from Station A and places it on Station B.
+ * Everything is read from scanEnvironment() / getObjectPose(); nothing is hard-coded.
  *
- * Rules:
- *   - Keep your controller pure and deterministic (it runs in both browser and headless CLI,
- *     and is executed against a canonical simulation engine during official evaluation).
- *   - Do NOT rely on Node-only `fs` modules inside `runMission` if you want it to run in
- *     both the browser dashboard and the headless CLI.
- *   - Do NOT modify files inside `packages/` to bypass physical constraints or scoring.
+ * Plan for one mission:
+ *   hover above part -> descend -> grasp -> lift -> travel -> hover above station B
+ *   -> descend -> release -> retreat
  *
- * @param {ReturnType<import('../../packages/robot-tools/index.js').createRobotTools>} tools
- * @param {{ scenarioId?: string, seed?: number }} [context]
+ * Every move is tested with checkCollision() BEFORE it is executed.
+ * Travel legs try routes from simplest to most complex and use the first collision-free one:
+ *   1. straight across at hover height
+ *   2. straight across higher up (every 10 cm, and just above each obstacle's top)
+ *   3. swing around obstacles along an arc that is further out from (or closer to) the robot base
+ * Routes are first planned with 10 mm of spare clearance; if none exists, with the exact check.
  */
+
+// ---- Tuning constants (distances in metres) ----
+const HOVER_HEIGHT = 0.12;        // how far above the grasp point we hover before descending
+const PLACE_CLEARANCE = 0.005;    // release the box this far above the platform (limit is 45 mm)
+const OBSTACLE_CLEARANCE = 0.14;  // TCP height above an obstacle top when flying over it (box hangs below TCP)
+const DETOUR_GAP = 0.10;          // how far outside/inside an obstacle a detour arc passes
+const TRAVEL_MARGIN = 0.01;       // extra clearance our own check demands on travel moves
+const MAX_TRAVEL_HEIGHT = 0.95;   // do not plan routes higher than this
+const HEIGHT_STEP = 0.10;         // also try travel heights every 10 cm between hover and the maximum
+const MAX_GRASP_ATTEMPTS = 3;     // retries after a gripper slip or a missed grasp
+const SPEED_TRAVEL = 1.0;         // speedScale for travel moves (simulator limit is 1.0)
+const SPEED_APPROACH = 0.5;       // slower speedScale near the part and the platform
+
+/** Main entry point called by the simulator. */
 export async function runMission(tools, context = {}) {
   const env = tools.scanEnvironment().data;
-  const state = tools.getRobotState().data;
+  const partId = env.destination.targetObjectId;
+  const notes = [];
 
-  // TODO (Level 1):
-  // 1. Inspect `env.objects`, `env.destination`, `env.platforms`, and `env.obstacles`.
-  // 2. Plan and execute a dynamic, collision-free pick-and-place movement sequence.
-  // 3. Verify grasp/release with `inspectGripper()` (retry on `GRIPPER_SLIP_FAULT`) and `getMissionStatus()`.
+  // 1. Pick the part, retrying if the gripper slips.
+  let picked = false;
+  for (let attempt = 1; attempt <= MAX_GRASP_ATTEMPTS && !picked; attempt++) {
+    picked = pick(tools, env, partId, notes, attempt);
+    if (!picked) recoverFromSlip(tools, partId, notes);
+  }
+  if (!picked) return finish(tools, env, context, notes, 'pick failed');
 
+  // 2. Carry the part to Station B and release it.
+  const placed = place(tools, env, partId, notes);
+  return finish(tools, env, context, notes, placed ? 'placed' : 'place failed');
+}
+
+export default runMission;
+
+// ---------------------------------------------------------------------------
+// Mission steps
+// ---------------------------------------------------------------------------
+
+/** Move above the part, descend, close the gripper and lift. Returns true if the part is held. */
+function pick(tools, env, partId, notes, attempt) {
+  const part = tools.getObjectPose(partId).data; // fresh reading before every attempt
+  const graspPoint = part.position;              // TCP goes to the part's centre
+  const yaw = part.yaw;                          // line the jaws up with the part
+  const hover = above(graspPoint, HOVER_HEIGHT);
+
+  if (!travelTo(tools, env, hover, yaw, notes, 'to part')) return false;
+  if (!safeMove(tools, graspPoint, yaw, SPEED_APPROACH)) return false;
+
+  const grasp = tools.closeGripper();
+  const held = tools.inspectGripper().data.holdingObjectId === partId;
+  notes.push(`attempt ${attempt}: closeGripper -> ${grasp.code}, holding=${held}`);
+  if (!grasp.ok || !held) return false;
+
+  return safeMove(tools, hover, yaw, SPEED_APPROACH); // lift straight up
+}
+
+/** Carry the held part over Station B, lower it, release it and retreat upwards. */
+function place(tools, env, partId, notes) {
+  const tcp = currentTcp(tools);
+  const heldPart = tools.getObjectPose(partId).data;
+  const yaw = heldPart.yaw; // keep the jaws turned as they were at the grasp
+
+  // A held part is read without sensor noise, so this offset is the real grasp error.
+  // Shifting the TCP by it puts the part's centre (not the TCP) on the station.
+  const truePart = heldPart.position;
+  const offset = [truePart[0] - tcp[0], truePart[1] - tcp[1], truePart[2] - tcp[2]];
+
+  const dest = env.destination.position;           // where the part's centre must end up
+  const release = [
+    dest[0] - offset[0],
+    dest[1] - offset[1],
+    dest[2] - offset[2] + PLACE_CLEARANCE,
+  ];
+  const hover = above(release, HOVER_HEIGHT);
+
+  if (!travelTo(tools, env, hover, yaw, notes, 'to station B')) return false;
+  if (!safeMove(tools, release, yaw, SPEED_APPROACH)) return false;
+
+  const open = tools.openGripper();
+  notes.push(`openGripper -> ${open.code}`);
+  if (!open.ok) return false;
+
+  safeMove(tools, hover, yaw, SPEED_APPROACH); // retreat straight up
+  return true;
+}
+
+/** After a failed grasp: open the jaws and lift clear so the next attempt starts cleanly. */
+function recoverFromSlip(tools, partId, notes) {
+  tools.openGripper();
+  const yaw = tools.getObjectPose(partId).data.yaw;
+  safeMove(tools, above(currentTcp(tools), HOVER_HEIGHT), yaw, SPEED_APPROACH);
+  notes.push('recovered: gripper opened and lifted, re-scanning part');
+}
+
+/** Build the summary object returned to the simulator. */
+function finish(tools, env, context, notes, outcome) {
+  console.log(notes.join('\n'));
   return {
-    controller: 'starter-incomplete',
-    notes: 'Mission controller is not yet implemented. Edit candidate/controller/missionController.js.',
+    controller: 'level1-route-planner',
+    outcome,
     scenarioId: env.scenarioId,
     seed: context.seed ?? env.seed,
-    initialTcp: state.endEffectorPose.position,
+    notes,
     missionStatus: tools.getMissionStatus().data,
   };
 }
 
-export default runMission;
+// ---------------------------------------------------------------------------
+// Route planning
+// ---------------------------------------------------------------------------
+
+/**
+ * Travel from the current TCP position to `goal` along the first collision-free route.
+ * First pass demands TRAVEL_MARGIN of spare room; if no route has it (tight layouts),
+ * a second pass accepts any route the simulator's exact check calls collision-free.
+ */
+function travelTo(tools, env, goal, yaw, notes, label) {
+  const start = currentTcp(tools);
+  for (const margin of [TRAVEL_MARGIN, 0]) {
+    for (const route of candidateRoutes(start, goal, env)) {
+      const jointPath = planPath(tools, route.waypoints, yaw, margin);
+      if (jointPath) {
+        notes.push(`${label}: ${route.name} (margin ${margin * 1000} mm)`);
+        tools.setPlannedPath([start, ...route.waypoints]);
+        return jointPath.every((joints) => tools.moveJoints(joints, { speedScale: SPEED_TRAVEL }).ok);
+      }
+    }
+  }
+  notes.push(`${label}: no collision-free route found`);
+  return false;
+}
+
+/**
+ * List candidate routes from simplest to most complex.
+ * Each route is a list of waypoints [x, y, z] that ends at `goal`.
+ */
+function candidateRoutes(start, goal, env) {
+  const routes = [];
+  const heights = travelHeights(start, goal, env.obstacles);
+  const radii = detourRadii(start, goal, env.obstacles);
+
+  // a) and b): go straight across at each height (lowest first)
+  for (const h of heights) {
+    routes.push({
+      name: `straight at z=${h.toFixed(2)}`,
+      waypoints: [atHeight(start, h), atHeight(goal, h), goal],
+    });
+  }
+  // c): swing around the robot base on an arc at a different radius
+  for (const h of heights) {
+    for (const r of radii) {
+      routes.push({
+        name: `arc r=${r.toFixed(2)} at z=${h.toFixed(2)}`,
+        waypoints: [atHeight(start, h), ...arcPoints(start, goal, r, h), atHeight(goal, h), goal],
+      });
+    }
+  }
+  return routes.map((route) => ({ ...route, waypoints: removeRepeats(start, route.waypoints) }));
+}
+
+/** Heights to try, lowest first: the hover height, every HEIGHT_STEP above it, and just above each obstacle. */
+function travelHeights(start, goal, obstacles) {
+  const base = Math.max(start[2], goal[2]);
+  const heights = [];
+  for (let h = base; h <= MAX_TRAVEL_HEIGHT; h += HEIGHT_STEP) heights.push(h);
+  for (const obs of obstacles) {
+    const top = obstacleTop(obs) + OBSTACLE_CLEARANCE;
+    if (top > base && top <= MAX_TRAVEL_HEIGHT) heights.push(top);
+  }
+  return heights.sort((a, b) => a - b);
+}
+
+/** Arc radii to try: just outside and just inside every obstacle (measured from the robot base). */
+function detourRadii(start, goal, obstacles) {
+  const radii = [];
+  for (const obs of obstacles) {
+    const distance = Math.hypot(obs.position[0], obs.position[1]);
+    const halfWidth = obstacleHalfWidth(obs);
+    radii.push(distance + halfWidth + DETOUR_GAP); // outside the obstacle
+    radii.push(distance - halfWidth - DETOUR_GAP); // inside the obstacle
+  }
+  // Prefer arcs close to the normal path (smallest change in radius first).
+  const normal = (radiusOf(start) + radiusOf(goal)) / 2;
+  return radii.filter((r) => r > 0.15).sort((a, b) => Math.abs(a - normal) - Math.abs(b - normal));
+}
+
+/** Three points along an arc around the base, between the start and goal angles. */
+function arcPoints(start, goal, radius, height) {
+  const a1 = Math.atan2(start[1], start[0]);
+  const a2 = Math.atan2(goal[1], goal[0]);
+  return [0.25, 0.5, 0.75].map((f) => {
+    const a = a1 + (a2 - a1) * f;
+    return [radius * Math.cos(a), radius * Math.sin(a), height];
+  });
+}
+
+/**
+ * Turn waypoints into joint targets with IK and check every segment for collisions.
+ * Returns the list of joint targets, or null if any waypoint is unreachable or any segment collides.
+ */
+function planPath(tools, waypoints, yaw, margin) {
+  let joints = tools.getJointPositions().data;
+  const path = [];
+  for (const point of waypoints) {
+    const next = solveNear(tools, point, yaw, joints);
+    if (!next || !segmentIsFree(tools, joints, next, margin)) return null;
+    path.push(next);
+    joints = next;
+  }
+  return path;
+}
+
+// ---------------------------------------------------------------------------
+// Low-level helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Check a short vertical move with checkCollision, then execute it. Returns true on success.
+ * Uses the simulator's exact check (no extra margin) because here we must get close to the platform.
+ */
+function safeMove(tools, position, yaw, speedScale) {
+  const from = tools.getJointPositions().data;
+  const to = solveNear(tools, position, yaw, from);
+  if (!to || !segmentIsFree(tools, from, to, 0)) return false;
+  return tools.moveJoints(to, { speedScale }).ok;
+}
+
+/** IK for a top-down pose, seeded with `seedJoints` so the arm keeps the same branch. */
+function solveNear(tools, position, yaw, seedJoints) {
+  const ik = tools.solveIK({ position, yaw }, { seedJoints });
+  return ik.ok ? ik.data.joints : null;
+}
+
+/** True if moving from one joint set to another hits nothing (arm, gripper and carried box). */
+function segmentIsFree(tools, fromJoints, toJoints, safetyMargin) {
+  const res = tools.checkCollision({ fromJoints, toJoints }, { safetyMargin });
+  return res.ok && !res.data.colliding;
+}
+
+/** Current TCP position. */
+function currentTcp(tools) {
+  return tools.getEndEffectorPose().data.position;
+}
+
+/** Point `dz` metres above `p`. */
+function above(p, dz) {
+  return [p[0], p[1], p[2] + dz];
+}
+
+/** Same XY as `p`, at height `z`. */
+function atHeight(p, z) {
+  return [p[0], p[1], z];
+}
+
+/** Horizontal distance from the robot base. */
+function radiusOf(p) {
+  return Math.hypot(p[0], p[1]);
+}
+
+/** Top surface height of a box or cylinder obstacle. */
+function obstacleTop(obs) {
+  const height = obs.type === 'cylinder' ? obs.height : obs.size[2];
+  return obs.position[2] + height / 2;
+}
+
+/** Half of the obstacle's largest horizontal extent (works for boxes and cylinders). */
+function obstacleHalfWidth(obs) {
+  if (obs.type === 'cylinder') return obs.radius;
+  return Math.hypot(obs.size[0], obs.size[1]) / 2;
+}
+
+/** Drop waypoints that are (almost) the same as the previous one. */
+function removeRepeats(start, waypoints) {
+  const result = [];
+  let prev = start;
+  for (const p of waypoints) {
+    if (Math.hypot(p[0] - prev[0], p[1] - prev[1], p[2] - prev[2]) > 1e-4) result.push(p);
+    prev = p;
+  }
+  return result;
+}
